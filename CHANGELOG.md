@@ -6,6 +6,21 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- Preserve literal binary markers, empty files, and line endings during restore.
+- Reject unsafe restore paths and avoid overwriting the input bundle or writing through existing links.
+- Validate file selection and custom ignore rules before truncating a bundle. Skip symbolic links and recognize empty bundles on subsequent runs.
+- Keep generated mdBook chapters out of later runs and avoid broken or conflicting chapter links.
+- Honor configured Git proxies and handle trailing slashes and URL parameters when naming bundles.
+
+### Changed
+
+- Update dependencies and require Rust 1.88 or newer.
+- Use the standard library for timestamps and Markdown parsing, and replace unsafe memory maps with buffered reads.
+
 ## [0.1.8] - 2026-02-18
 
 ### Fixed

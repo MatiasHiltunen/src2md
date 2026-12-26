@@ -1,11 +1,11 @@
 use crate::writer::OUTPUT_MAGIC_BYTES;
-use anyhow::Result;
+use anyhow::{Context, Result};
 use ignore::{DirEntry, WalkBuilder};
 use log::{debug, trace, warn};
-use memmap2::MmapOptions;
 use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::fs::File;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 /// Lock file patterns that are excluded by default.
@@ -42,12 +42,18 @@ const LOCK_FILE_EXTENSIONS: &[&str] = &["lock", "lockb"];
 ///
 /// # Returns
 ///
-/// A vector of `DirEntry` items representing all matching files.
+/// A vector of matching regular files in path order.
+///
+/// # Errors
+///
+/// Returns an error if the project root cannot be read or an explicitly
+/// requested ignore file cannot be loaded or parsed.
 ///
 /// # Default Exclusions
 ///
 /// The following are always excluded:
 /// - Hidden files and directories (starting with `.`)
+/// - Symbolic links
 /// - Lock files (package-lock.json, yarn.lock, Cargo.lock, etc.)
 /// - The explicit `output_path` if provided
 /// - Any file that starts with the src2md magic header
@@ -60,13 +66,22 @@ pub fn collect_files(
 ) -> Result<Vec<DirEntry>> {
     let mut builder = WalkBuilder::new(project_root);
 
-    // Configure walker to skip hidden files/directories
-    builder.hidden(true).ignore(false);
+    // Explicit negations can override the walker's default hidden filter.
+    // Prune hidden directories even in that case. The walker always visits the
+    // project root itself, which can be a hidden temporary clone directory.
+    builder
+        .hidden(true)
+        .ignore(false)
+        .filter_entry(|entry| !is_hidden(entry))
+        .sort_by_file_name(OsStr::cmp);
 
-    // If a user-provided ignore file exists, use it
     if let Some(ignore_path) = ignore_file {
         debug!("Using ignore file: {}", ignore_path.display());
-        builder.add_ignore(ignore_path);
+        // Anchor patterns to the project, even when walking a temporary clone.
+        if let Some(err) = builder.current_dir(project_root).add_ignore(ignore_path) {
+            return Err(err)
+                .with_context(|| format!("Failed to load ignore file {}", ignore_path.display()));
+        }
     }
 
     // Canonicalize output path for reliable comparison
@@ -81,7 +96,6 @@ pub fn collect_files(
 
     let walker = builder.build();
     let mut entries = Vec::new();
-    let mut skipped_hidden = 0;
     let mut skipped_lock = 0;
     let mut skipped_outputs = 0;
     let mut skipped_extensions = 0;
@@ -91,14 +105,8 @@ pub fn collect_files(
             Ok(entry) => {
                 let path = entry.path();
 
-                if !path.is_file() {
-                    continue;
-                }
-
-                // Skip hidden files (the walker with hidden(true) should skip hidden dirs)
-                if is_hidden(&entry) {
-                    trace!("Skipping hidden file: {}", path.display());
-                    skipped_hidden += 1;
+                // Path::is_file follows symlinks, including links out of the project.
+                if !entry.file_type().is_some_and(|ty| ty.is_file()) {
                     continue;
                 }
 
@@ -140,6 +148,11 @@ pub fn collect_files(
 
                 entries.push(entry);
             }
+            Err(err) if err.depth() == Some(0) => {
+                return Err(err).with_context(|| {
+                    format!("Failed to walk project root {}", project_root.display())
+                });
+            }
             Err(err) => {
                 warn!("Error walking path: {err}");
             }
@@ -147,9 +160,6 @@ pub fn collect_files(
     }
 
     // Log summary of skipped files
-    if skipped_hidden > 0 {
-        debug!("Skipped {} hidden file(s)", skipped_hidden);
-    }
     if skipped_lock > 0 {
         debug!("Skipped {} lock file(s)", skipped_lock);
     }
@@ -170,47 +180,18 @@ pub fn collect_files(
     Ok(entries)
 }
 
-/// Checks if a file is a src2md output by reading its magic header.
-///
-/// This uses memory-mapped I/O to efficiently read just the first few bytes
-/// without loading the entire file into memory.
+/// Checks only the fixed-length magic header, without mapping the file.
 fn is_src2md_output(path: &Path) -> bool {
-    let file = match File::open(path) {
-        Ok(f) => f,
-        Err(_) => return false,
-    };
-
-    // Get file metadata to check size
-    let metadata = match file.metadata() {
-        Ok(m) => m,
-        Err(_) => return false,
-    };
-
-    // File must be at least as long as the magic header
-    if metadata.len() < OUTPUT_MAGIC_BYTES.len() as u64 {
-        return false;
-    }
-
-    // Memory-map just enough to check the header
-    // SAFETY: We only read from the memory-mapped region and the file
-    // remains open for the duration of the check.
-    let mmap = match unsafe { MmapOptions::new().len(OUTPUT_MAGIC_BYTES.len()).map(&file) } {
-        Ok(m) => m,
-        Err(_) => return false,
-    };
-
-    mmap[..] == OUTPUT_MAGIC_BYTES[..]
+    let mut header = [0; OUTPUT_MAGIC_BYTES.len()];
+    File::open(path)
+        .and_then(|mut file| file.read_exact(&mut header))
+        .is_ok()
+        && header == OUTPUT_MAGIC_BYTES
 }
 
-/// Checks if a file itself is hidden (filename starts with a dot).
-/// This only checks the filename, not the full path, since we filter
-/// directories during the walk and shouldn't check parent directories
-/// outside the project root.
+/// Check only the current entry, since the project itself may be in a hidden directory.
 fn is_hidden(entry: &DirEntry) -> bool {
-    entry
-        .file_name()
-        .to_str()
-        .is_some_and(|s| s.starts_with('.'))
+    entry.file_name().as_encoded_bytes().starts_with(b".")
 }
 
 /// Checks if a file is a lock file based on its name or extension.
@@ -275,6 +256,73 @@ mod tests {
         let entries = collect_files(root, None, &HashSet::new(), None, &HashSet::new())?;
 
         assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].file_name(), "file1.rs");
+        assert_eq!(entries[1].file_name(), "file2.txt");
+        Ok(())
+    }
+
+    #[test]
+    fn test_missing_project_root_is_an_error() -> Result<()> {
+        let temp_dir = tempdir()?;
+        let root = temp_dir.path().join("missing");
+        assert!(collect_files(&root, None, &HashSet::new(), None, &HashSet::new()).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn test_custom_ignore_rules_are_relative_to_project_root() -> Result<()> {
+        let temp_dir = tempdir()?;
+        let root = temp_dir.path().join("project");
+        fs::create_dir_all(root.join("src"))?;
+        fs::write(root.join("private.txt"), "skip")?;
+        fs::write(root.join("src/private.txt"), "keep")?;
+        let rules = temp_dir.path().join("rules");
+        fs::write(&rules, "/private.txt\n")?;
+
+        let entries = collect_files(&root, Some(&rules), &HashSet::new(), None, &HashSet::new())?;
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].path(), root.join("src/private.txt"));
+        Ok(())
+    }
+
+    #[test]
+    fn test_invalid_custom_ignore_is_an_error() -> Result<()> {
+        let temp_dir = tempdir()?;
+        let root = temp_dir.path();
+        let rules = root.join(".rules");
+        let collect = || collect_files(root, Some(&rules), &HashSet::new(), None, &HashSet::new());
+        assert!(collect().is_err(), "missing ignore file");
+        fs::write(&rules, "*.txt\n[z-a]\n")?;
+        assert!(collect().is_err(), "malformed ignore pattern");
+        Ok(())
+    }
+
+    #[test]
+    fn test_ignore_negation_cannot_include_hidden_directories() -> Result<()> {
+        let temp_dir = tempdir()?;
+        let root = temp_dir.path();
+        fs::create_dir(root.join(".hidden"))?;
+        fs::write(root.join(".hidden/file.txt"), "hidden")?;
+        let rules = root.join(".rules");
+        fs::write(&rules, "!.hidden/\n")?;
+
+        let entries = collect_files(root, Some(&rules), &HashSet::new(), None, &HashSet::new())?;
+        assert!(entries.is_empty());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_file_symlinks_are_not_followed() -> Result<()> {
+        let temp_dir = tempdir()?;
+        let root = temp_dir.path().join("project");
+        fs::create_dir(&root)?;
+        let outside = temp_dir.path().join("outside.txt");
+        fs::write(&outside, "outside the project")?;
+        std::os::unix::fs::symlink(outside, root.join("link.txt"))?;
+
+        let entries = collect_files(&root, None, &HashSet::new(), None, &HashSet::new())?;
+        assert!(entries.is_empty());
         Ok(())
     }
 

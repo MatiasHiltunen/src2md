@@ -21,6 +21,7 @@ pub fn get_language_tag(path: &Path) -> &'static str {
 
     // Check filename first for special cases
     match filename.as_str() {
+        name if name.ends_with(".blade.php") => return "blade",
         "dockerfile" => return "dockerfile",
         "makefile" | "gnumakefile" => return "makefile",
         "cmakelists.txt" => return "cmake",
@@ -159,7 +160,6 @@ pub fn get_language_tag(path: &Path) -> &'static str {
 
         // PHP
         "php" | "phtml" => "php",
-        "blade.php" => "blade",
 
         // Swift / Apple
         "swift" => "swift",
@@ -247,6 +247,8 @@ mod tests {
 
     #[test]
     fn test_special_filenames() {
+        assert_eq!(get_language_tag(Path::new("view.blade.php")), "blade");
+        assert_eq!(get_language_tag(Path::new("index.php")), "php");
         assert_eq!(get_language_tag(Path::new("Dockerfile")), "dockerfile");
         assert_eq!(get_language_tag(Path::new("Makefile")), "makefile");
         assert_eq!(get_language_tag(Path::new("CMakeLists.txt")), "cmake");

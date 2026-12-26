@@ -6,16 +6,17 @@
 //!
 //! # Example
 //!
-//! ```rust,ignore
+//! ```rust,no_run
 //! use src2md::git::clone_repository;
 //!
-//! let (temp_dir, repo_path) = clone_repository("https://github.com/user/repo")?;
-//! // repo_path points to the cloned repository
-//! // temp_dir is dropped when it goes out of scope, cleaning up the clone
+//! let cloned = clone_repository("https://github.com/user/repo", None)?;
+//! println!("{}", cloned.path().display());
+//! // Dropping cloned removes the temporary checkout.
+//! # Ok::<(), anyhow::Error>(())
 //! ```
 
 use anyhow::{Context, Result};
-use git2::{FetchOptions, RemoteCallbacks, build::RepoBuilder};
+use git2::{FetchOptions, ProxyOptions, RemoteCallbacks, build::RepoBuilder};
 use log::{debug, info};
 use std::path::PathBuf;
 use tempfile::TempDir;
@@ -58,7 +59,7 @@ impl ClonedRepo {
 /// - The repository cannot be cloned (network error, auth failure, etc.)
 /// - The temporary directory cannot be created
 pub fn clone_repository(url: &str, branch: Option<&str>) -> Result<ClonedRepo> {
-    info!("Cloning repository: {}", url);
+    info!("Cloning repository");
 
     // Create a temporary directory for the clone
     let temp_dir = TempDir::new().context("Failed to create temporary directory for git clone")?;
@@ -88,7 +89,9 @@ pub fn clone_repository(url: &str, branch: Option<&str>) -> Result<ClonedRepo> {
 
     // Configure fetch options
     let mut fetch_opts = FetchOptions::new();
-    fetch_opts.remote_callbacks(callbacks);
+    let mut proxy = ProxyOptions::new();
+    proxy.auto();
+    fetch_opts.proxy_options(proxy).remote_callbacks(callbacks);
     // Note: We do NOT use shallow clone (depth(1)) as it can miss files in some edge cases
 
     // Build and execute the clone
@@ -97,12 +100,12 @@ pub fn clone_repository(url: &str, branch: Option<&str>) -> Result<ClonedRepo> {
 
     if let Some(branch_name) = branch {
         debug!("Checking out branch: {}", branch_name);
-        builder.branch(branch_name);
+        builder.branch(branch_name)?;
     }
 
     builder
         .clone(url, &clone_path)
-        .with_context(|| format!("Failed to clone repository: {}", url))?;
+        .context("Failed to clone repository")?;
 
     info!("Clone complete: {}", clone_path.display());
 
@@ -116,31 +119,24 @@ pub fn clone_repository(url: &str, branch: Option<&str>) -> Result<ClonedRepo> {
 ///
 /// # Examples
 ///
-/// ```rust,ignore
-/// assert_eq!(repo_name_from_url("https://github.com/user/repo.git"), Some("repo"));
-/// assert_eq!(repo_name_from_url("https://github.com/user/repo"), Some("repo"));
-/// assert_eq!(repo_name_from_url("git@github.com:user/repo.git"), Some("repo"));
+/// ```rust
+/// use src2md::repo_name_from_url;
+/// assert_eq!(repo_name_from_url("https://github.com/user/repo.git").as_deref(), Some("repo"));
+/// assert_eq!(repo_name_from_url("git@github.com:user/repo.git").as_deref(), Some("repo"));
 /// ```
 pub fn repo_name_from_url(url: &str) -> Option<String> {
-    // Handle both HTTPS and SSH URLs
-    let path = if url.contains("://") {
-        // HTTPS URL: https://github.com/user/repo.git
-        url.rsplit('/').next()?
-    } else if url.contains(':') {
-        // SSH URL: git@github.com:user/repo.git
-        url.rsplit(':').next()?.rsplit('/').next()?
+    let url = url.split(['?', '#']).next()?.trim_end_matches('/');
+    let path = if let Some((_, rest)) = url.split_once("://") {
+        rest.split_once('/')?.1
     } else {
-        return None;
+        url.split_once(':')?.1
     };
-
-    // Remove .git suffix if present
-    let name = path.strip_suffix(".git").unwrap_or(path);
-
-    if name.is_empty() {
-        None
-    } else {
-        Some(name.to_string())
+    let last = path.rsplit('/').next()?;
+    let name = last.strip_suffix(".git").unwrap_or(last);
+    if matches!(name, "" | "." | "..") || name.contains(['\\', ':']) {
+        return None;
     }
+    Some(name.to_string())
 }
 
 #[cfg(test)]
@@ -173,6 +169,15 @@ mod tests {
             repo_name_from_url("git@github.com:user/myrepo"),
             Some("myrepo".to_string())
         );
+    }
+
+    #[test]
+    fn test_repo_name_strips_url_extras() {
+        assert_eq!(
+            repo_name_from_url("https://example.com/team/demo.git/?ref=main#readme").as_deref(),
+            Some("demo")
+        );
+        assert_eq!(repo_name_from_url("https://example.com/"), None);
     }
 
     #[test]
