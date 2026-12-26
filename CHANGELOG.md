@@ -8,6 +8,8 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+## [0.1.9] - 2026-12-26
+
 ### Fixed
 
 - Preserve literal binary markers, empty files, and line endings during restore.
@@ -105,6 +107,8 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 - Binary file detection and placeholder output
 - Custom ignore file support
 
+[Unreleased]: https://github.com/MatiasHiltunen/src2md/compare/v0.1.9...HEAD
+[0.1.9]: https://github.com/MatiasHiltunen/src2md/compare/v0.1.8...v0.1.9
 [0.1.8]: https://github.com/MatiasHiltunen/src2md/compare/v0.1.7...v0.1.8
 [0.1.7]: https://github.com/MatiasHiltunen/src2md/compare/v0.1.6...v0.1.7
 [0.1.6]: https://github.com/MatiasHiltunen/src2md/compare/v0.1.5...v0.1.6
