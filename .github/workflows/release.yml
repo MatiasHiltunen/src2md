@@ -2,7 +2,6 @@ name: Release
 
 on:
   push:
-    branches: [main]
     tags:
       - "v*"
 
@@ -11,16 +10,10 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
-  RELEASE_TAG: ${{ github.ref_type == 'tag' && github.ref_name || 'v0.1.9' }}
+  RELEASE_TAG: ${{ github.ref_name }}
 
 jobs:
   validate:
-    # Bootstrap v0.1.9 only from the verified merge. All other releases need a tag.
-    if: >-
-      github.ref_type == 'tag' ||
-      (github.ref == 'refs/heads/main' &&
-       github.event.before == '67554c4e2cf9f8d6183afd3aba448d7d18a4322a' &&
-       startsWith(github.event.head_commit.message, 'chore: release v0.1.9'))
     name: Check release version
     runs-on: ubuntu-latest
     steps:
@@ -35,12 +28,6 @@ jobs:
           if os.environ["RELEASE_TAG"] != f"v{version}":
               raise SystemExit(f"Expected tag v{version} for this package")
           PYTHON
-
-      - name: Ensure the new tag is unused
-        if: github.ref_type == 'branch'
-        run: |
-          existing=$(git ls-remote --tags origin "refs/tags/$RELEASE_TAG")
-          test -z "$existing"
 
   # Build binaries for all platforms
   build:
