@@ -6,17 +6,12 @@
 //! - Nested folders become nested chapters
 
 use crate::utils::get_language_tag;
-use anyhow::{Context, Result};
-use content_inspector::{ContentType, inspect};
+use crate::writer::{calculate_fence, read_text};
+use anyhow::{Context, Result, ensure};
 use ignore::DirEntry;
 use log::{debug, info};
-use memmap2::MmapOptions;
-use std::collections::BTreeMap;
-use std::fs::File as StdFile;
-use std::future::Future;
-use std::path::{Path, PathBuf};
-use std::pin::Pin;
-use std::str;
+use std::collections::{BTreeMap, HashSet};
+use std::path::{Component, Path, PathBuf};
 use tokio::fs;
 
 /// Represents a chapter in the mdbook structure.
@@ -81,11 +76,23 @@ impl MdbookWriter {
 
     /// Adds files to the chapter structure.
     pub fn add_files(&mut self, entries: &[DirEntry]) {
+        // A second run may have collected the previous book. Resolve both paths
+        // once, as the CLI accepts a relative output and an absolute project root.
+        let output = self.output_dir.canonicalize().ok().and_then(|dir| {
+            let root = self.project_root.canonicalize().ok()?;
+            dir.strip_prefix(root).ok().map(Path::to_owned)
+        });
         for entry in entries {
-            let path = entry.path();
-            if let Ok(rel_path) = path.strip_prefix(&self.project_root) {
-                self.root.insert(rel_path);
+            let Ok(path) = entry.path().strip_prefix(&self.project_root) else {
+                continue;
+            };
+            if path.as_os_str().is_empty()
+                || !path.components().all(|c| matches!(c, Component::Normal(_)))
+                || output.as_ref().is_some_and(|dir| path.starts_with(dir))
+            {
+                continue;
             }
+            self.root.insert(path);
         }
     }
 
@@ -98,122 +105,110 @@ impl MdbookWriter {
                 format!("Failed to create output dir: {}", self.output_dir.display())
             })?;
 
-        // Generate and write SUMMARY.md
-        let summary = self.generate_summary();
+        ensure!(
+            fs::canonicalize(&self.output_dir).await?
+                != fs::canonicalize(&self.project_root).await?,
+            "mdBook output must be a separate directory from the project root"
+        );
+
+        let mut summary = String::from("# Summary\n\n");
+        self.write_chapters(&self.root, Path::new(""), Path::new(""), &mut summary, 0)
+            .await?;
+
         let summary_path = self.output_dir.join("SUMMARY.md");
         fs::write(&summary_path, summary)
             .await
             .with_context(|| "Failed to write SUMMARY.md")?;
         info!("Wrote: {}", summary_path.display());
-
-        // Write chapter files
-        self.write_chapters(&self.root, &PathBuf::new(), &PathBuf::new(), 0)
-            .await?;
-
         Ok(())
     }
 
-    /// Generates the SUMMARY.md content.
-    fn generate_summary(&self) -> String {
-        let mut summary = String::from("# Summary\n\n");
-
-        // Root files go into "Introduction"
-        if !self.root.files.is_empty() {
+    /// Write chapters and their summary entries together so the links always
+    /// use the filenames chosen for the book, even for reserved chapter names.
+    async fn write_chapters(
+        &self,
+        chapter: &Chapter,
+        rel_path: &Path,
+        src_path: &Path,
+        summary: &mut String,
+        depth: usize,
+    ) -> Result<()> {
+        // Chapter files and subdirectories share the same namespace. Reserve
+        // both names, case-insensitively, so the book is portable to Windows.
+        let mut used = HashSet::new();
+        if depth == 0 {
+            used.insert(String::from("summary.md"));
+        }
+        if depth == 0 && !chapter.files.is_empty() {
+            used.insert(String::from("introduction.md"));
+            let intro_path = self.output_dir.join("introduction.md");
+            let content = self
+                .generate_chapter_content(&chapter.files, src_path, "Introduction")
+                .await?;
+            fs::write(&intro_path, content)
+                .await
+                .with_context(|| "Failed to write introduction.md")?;
+            info!("Wrote: {}", intro_path.display());
             summary.push_str("- [Introduction](./introduction.md)\n");
         }
 
-        // Add chapters for each top-level directory
-        self.append_summary_entries(&mut summary, &self.root.children, &PathBuf::new(), 0);
-
-        summary
-    }
-
-    /// Recursively appends chapter entries to the summary.
-    fn append_summary_entries(
-        &self,
-        summary: &mut String,
-        chapters: &BTreeMap<String, Chapter>,
-        parent_path: &Path,
-        depth: usize,
-    ) {
-        let indent = "  ".repeat(depth);
-
-        for (name, chapter) in chapters {
-            if !chapter.has_content() {
+        for (name, child) in &chapter.children {
+            if !child.has_content() {
                 continue;
             }
 
-            let chapter_path = parent_path.join(name);
-            let md_path = format!("./{}.md", chapter_path.display());
+            // A backslash can be a literal filename character on Unix.
+            let mut stem = name.replace(['\\', '<', '>', '#', '?', '\r', '\n', '\t'], "_");
+            while used.contains(&stem.to_ascii_lowercase())
+                || used.contains(&format!("{}.md", stem.to_ascii_lowercase()))
+            {
+                stem.insert(0, '_');
+            }
+            used.insert(stem.to_ascii_lowercase());
+            used.insert(format!("{}.md", stem.to_ascii_lowercase()));
 
-            summary.push_str(&format!("{}- [{}]({})\n", indent, name, md_path));
-
-            // Recurse into children
-            self.append_summary_entries(summary, &chapter.children, &chapter_path, depth + 1);
-        }
-    }
-
-    /// Recursively writes chapter files.
-    /// Uses Box::pin for async recursion.
-    ///
-    /// # Arguments
-    /// * `chapter` - The chapter to write
-    /// * `rel_path` - The relative path to this chapter from the output dir (for .md file naming)
-    /// * `src_path` - The source path prefix for finding files in project_root
-    /// * `depth` - Current depth (0 = root)
-    fn write_chapters<'a>(
-        &'a self,
-        chapter: &'a Chapter,
-        rel_path: &'a Path,
-        src_path: &'a Path,
-        depth: usize,
-    ) -> Pin<Box<dyn Future<Output = Result<()>> + Send + 'a>> {
-        Box::pin(async move {
-            // Write introduction.md for root files
-            if depth == 0 && !chapter.files.is_empty() {
-                let intro_path = self.output_dir.join("introduction.md");
-                let content = self
-                    .generate_chapter_content(&chapter.files, src_path, "Introduction")
-                    .await?;
-                fs::write(&intro_path, content)
+            let child_src_path = src_path.join(name);
+            let md_file = rel_path.join(format!("{stem}.md"));
+            let md_path = self.output_dir.join(&md_file);
+            if let Some(parent) = md_path.parent() {
+                fs::create_dir_all(parent)
                     .await
-                    .with_context(|| "Failed to write introduction.md")?;
-                info!("Wrote: {}", intro_path.display());
+                    .with_context(|| format!("Failed to create dir: {}", parent.display()))?;
             }
 
-            // Write chapter files for subdirectories
-            for (name, child) in &chapter.children {
-                let child_rel_path = rel_path.join(name);
-                let child_src_path = src_path.join(name);
+            let content = self
+                .generate_chapter_content(&child.files, &child_src_path, name)
+                .await?;
+            fs::write(&md_path, content)
+                .await
+                .with_context(|| format!("Failed to write {}", md_path.display()))?;
+            info!("Wrote: {}", md_path.display());
 
-                // Write a chapter file for any chapter with content so SUMMARY links stay valid.
-                if child.has_content() {
-                    let md_filename = format!("{}.md", child_rel_path.display());
-                    let md_path = self.output_dir.join(&md_filename);
-
-                    // Create parent directories if needed
-                    if let Some(parent) = md_path.parent() {
-                        fs::create_dir_all(parent).await.with_context(|| {
-                            format!("Failed to create dir: {}", parent.display())
-                        })?;
-                    }
-
-                    let content = self
-                        .generate_chapter_content(&child.files, &child_src_path, name)
-                        .await?;
-                    fs::write(&md_path, content)
-                        .await
-                        .with_context(|| format!("Failed to write {}", md_path.display()))?;
-                    info!("Wrote: {}", md_path.display());
-                }
-
-                // Recurse into children
-                self.write_chapters(child, &child_rel_path, &child_src_path, depth + 1)
-                    .await?;
+            let indent = "  ".repeat(depth);
+            let label = name
+                .replace(['\n', '\r'], " ")
+                .replace('\\', "\\\\")
+                .replace('[', "\\[")
+                .replace(']', "\\]");
+            let link = format!("./{}", md_file.display());
+            #[cfg(windows)]
+            let link = link.replace('\\', "/");
+            if link.contains([' ', '(', ')']) {
+                summary.push_str(&format!("{indent}- [{label}](<{link}>)\n"));
+            } else {
+                summary.push_str(&format!("{indent}- [{label}]({link})\n"));
             }
 
-            Ok(())
-        })
+            Box::pin(self.write_chapters(
+                child,
+                &rel_path.join(stem),
+                &child_src_path,
+                summary,
+                depth + 1,
+            ))
+            .await?;
+        }
+        Ok(())
     }
 
     /// Generates the content for a chapter file.
@@ -250,29 +245,8 @@ impl MdbookWriter {
 
         debug!("Processing: {}", rel_path.display());
 
-        // Memory-map the file for efficient reading
-        let file = StdFile::open(full_path)
-            .with_context(|| format!("Failed to open file: {}", full_path.display()))?;
-
-        let mmap = unsafe {
-            MmapOptions::new()
-                .map(&file)
-                .with_context(|| format!("Failed to mmap file: {}", full_path.display()))?
-        };
-
-        // Check for binary content
-        let sample_size = std::cmp::min(8192, mmap.len());
-        let content_type = inspect(&mmap[..sample_size]);
-
-        if content_type == ContentType::BINARY {
-            return Ok(format!("## {}\n\n(binary file omitted)\n\n", filename));
-        }
-
-        // Get content as string
-        let text = match str::from_utf8(&mmap) {
-            Ok(s) => s.to_string(),
-            Err(_) => std::fs::read_to_string(full_path)
-                .with_context(|| format!("Fallback read failed for {}", full_path.display()))?,
+        let Some(text) = read_text(full_path).await? else {
+            return Ok(format!("## {filename}\n\n(binary file omitted)\n\n"));
         };
 
         // Get language tag for syntax highlighting
@@ -286,29 +260,6 @@ impl MdbookWriter {
             filename, fence, lang, text, fence
         ))
     }
-}
-
-/// Calculates the appropriate fence string for wrapping content.
-///
-/// Returns a fence with at least 3 backticks, or more if the content
-/// contains backtick sequences that would interfere with parsing.
-fn calculate_fence(content: &str) -> String {
-    let max_backtick_run = content
-        .lines()
-        .filter_map(|line| {
-            let trimmed = line.trim_start();
-            if trimmed.starts_with('`') {
-                Some(trimmed.chars().take_while(|&c| c == '`').count())
-            } else {
-                None
-            }
-        })
-        .max()
-        .unwrap_or(0);
-
-    // Minimum fence length is 3, or one more than the max found in content
-    let fence_len = max_backtick_run.max(2) + 1;
-    "`".repeat(fence_len)
 }
 
 /// Generates mdbook output from collected files.
@@ -372,6 +323,78 @@ mod tests {
         chapter.insert(Path::new("src/main.rs"));
         assert!(chapter.has_content());
         assert!(chapter.children["src"].has_content());
+    }
+
+    #[tokio::test]
+    async fn repeated_generation_excludes_the_previous_book() -> Result<()> {
+        let project = tempfile::tempdir()?;
+        let root = project.path();
+        let book = root.join("book/src");
+        fs::write(root.join("file.rs"), "fn main() {}").await?;
+
+        for _ in 0..2 {
+            let entries = crate::collect_files(root, None, &HashSet::new(), None, &HashSet::new())?;
+            generate_mdbook(&entries, root, &book).await?;
+            let summary = fs::read_to_string(book.join("SUMMARY.md")).await?;
+            assert!(summary.contains("[Introduction]"));
+            assert!(!summary.contains("[book]"));
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn nested_links_preserve_spaces_and_dots() -> Result<()> {
+        let project = tempfile::tempdir()?;
+        let root = project.path();
+        let book = root.join("book");
+        fs::create_dir_all(root.join("my lib/v1.2")).await?;
+        fs::write(root.join("my lib/v1.2/main.rs"), "fn main() {}").await?;
+        let entries = crate::collect_files(root, None, &HashSet::new(), None, &HashSet::new())?;
+        generate_mdbook(&entries, root, &book).await?;
+        let summary = fs::read_to_string(book.join("SUMMARY.md")).await?;
+        assert!(summary.contains("[v1.2](<./my lib/v1.2.md>)"));
+        assert!(book.join("my lib/v1.2.md").is_file());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn reserved_names_do_not_overwrite_the_book() -> Result<()> {
+        let project = tempfile::tempdir()?;
+        let root = project.path();
+        let book = root.join("book");
+        fs::write(root.join("README.md"), "root content").await?;
+        for dir in ["SUMMARY", "introduction", "_introduction"] {
+            fs::create_dir(root.join(dir)).await?;
+            fs::write(root.join(dir).join("file.txt"), dir).await?;
+        }
+
+        let entries = crate::collect_files(root, None, &HashSet::new(), None, &HashSet::new())?;
+        generate_mdbook(&entries, root, &book).await?;
+        let summary = fs::read_to_string(book.join("SUMMARY.md")).await?;
+        assert!(summary.contains("[SUMMARY](./_SUMMARY.md)"));
+        assert!(summary.contains("[introduction](./__introduction.md)"));
+        assert!(
+            fs::read_to_string(book.join("introduction.md"))
+                .await?
+                .contains("root content")
+        );
+        assert!(
+            fs::read_to_string(book.join("__introduction.md"))
+                .await?
+                .contains("## file.txt")
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn refuses_to_overwrite_project_root() -> Result<()> {
+        let project = tempfile::tempdir()?;
+        let root = project.path();
+        let path = root.join("SUMMARY.md");
+        fs::write(&path, "original").await?;
+        assert!(generate_mdbook(&[], root, root).await.is_err());
+        assert_eq!(fs::read_to_string(path).await?, "original");
+        Ok(())
     }
 
     #[test]

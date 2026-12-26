@@ -23,7 +23,7 @@
 //! The following are always excluded by default:
 //! - Hidden files and directories (starting with `.`)
 //! - Lock files (package-lock.json, yarn.lock, Cargo.lock, etc.)
-//! - Previous src2md output files
+//! - Symbolic links and previous src2md output files
 //!
 //! ## Usage
 //!
@@ -85,15 +85,18 @@ pub use git::{ClonedRepo, clone_repository, repo_name_from_url};
 #[cfg(feature = "mdbook")]
 pub use mdbook::generate_mdbook;
 
-use anyhow::Result;
-use log::error;
+use anyhow::{Context, Result, ensure};
+use log::info;
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
 use tokio::fs::File;
 use tokio::io::BufWriter;
 
 /// Generate a Markdown file from source/text files
 ///
 /// If `fail_fast` is true in the config, stops on first error.
-/// Otherwise, logs errors and continues processing remaining files.
+/// Otherwise, logs input errors and continues processing remaining files.
+/// Errors writing the output always stop the operation.
 ///
 /// # Output File Handling
 ///
@@ -107,64 +110,79 @@ use tokio::io::BufWriter;
 /// Hidden files, lock files, and previous src2md outputs are always excluded.
 /// Use the `extensions` field to filter by file type.
 pub async fn run_src2md(config: Config) -> Result<()> {
-    let file = File::create(&config.output_path).await?;
-    let buf_writer = BufWriter::new(file);
-    let mut md_writer = MarkdownWriter::new(buf_writer);
-
-    let entries = collect_files(
+    write_bundle(
         &config.project_root,
+        &config.output_path,
         config.ignore_file.as_ref(),
         &config.specific_paths,
-        Some(&config.output_path),
         &config.extensions,
-    )?;
-
-    for entry in entries {
-        if let Err(e) = md_writer.write_entry(&entry, &config.project_root).await {
-            if config.fail_fast {
-                return Err(e);
-            }
-            error!("Failed to write {}: {e}", entry.path().display());
-        }
-    }
-
-    md_writer.flush().await?;
-    Ok(())
+        config.fail_fast,
+    )
+    .await
 }
 
 /// Generate a Markdown file from a specific directory path.
 ///
-/// This is a convenience function that creates a Config and runs src2md.
 /// Useful when you have a path (e.g., from a cloned git repo) and want to
 /// process it without constructing a full Config.
 pub async fn run_src2md_on_path(
-    project_root: std::path::PathBuf,
-    output_path: std::path::PathBuf,
-    ignore_file: Option<std::path::PathBuf>,
-    extensions: &std::collections::HashSet<String>,
+    project_root: PathBuf,
+    output_path: PathBuf,
+    ignore_file: Option<PathBuf>,
+    extensions: &HashSet<String>,
     fail_fast: bool,
 ) -> Result<()> {
-    let file = File::create(&output_path).await?;
-    let buf_writer = BufWriter::new(file);
-    let mut md_writer = MarkdownWriter::new(buf_writer);
-
-    let entries = collect_files(
+    write_bundle(
         &project_root,
+        &output_path,
         ignore_file.as_ref(),
-        &std::collections::HashSet::new(),
-        Some(&output_path),
+        &HashSet::new(),
+        extensions,
+        fail_fast,
+    )
+    .await
+}
+
+async fn write_bundle(
+    project_root: &Path,
+    output_path: &PathBuf,
+    ignore_file: Option<&PathBuf>,
+    specific_paths: &HashSet<PathBuf>,
+    extensions: &HashSet<String>,
+    fail_fast: bool,
+) -> Result<()> {
+    info!("Output file: {}", output_path.display());
+    // Resolve the selection before opening the destination for writing.
+    let canonical_output = output_path.canonicalize().ok();
+    for path in specific_paths {
+        let input = path
+            .canonicalize()
+            .with_context(|| format!("Cannot access input {}", path.display()))?;
+        ensure!(
+            canonical_output.as_ref() != Some(&input),
+            "Input and output are the same file: {}",
+            path.display()
+        );
+    }
+    let entries = collect_files(
+        project_root,
+        ignore_file,
+        specific_paths,
+        Some(output_path),
         extensions,
     )?;
 
+    info!("Processing {} files", entries.len());
+    let file = File::create(output_path)
+        .await
+        .with_context(|| format!("Failed to create {}", output_path.display()))?;
+    let mut writer = MarkdownWriter::new(BufWriter::new(file));
     for entry in entries {
-        if let Err(e) = md_writer.write_entry(&entry, &project_root).await {
-            if fail_fast {
-                return Err(e);
-            }
-            error!("Failed to write {}: {e}", entry.path().display());
-        }
+        writer
+            .write_entry_with_policy(&entry, project_root, fail_fast)
+            .await?;
     }
-
-    md_writer.flush().await?;
+    writer.flush().await?;
+    info!("Done: {}", output_path.display());
     Ok(())
 }

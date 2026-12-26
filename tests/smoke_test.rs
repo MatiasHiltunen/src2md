@@ -507,6 +507,42 @@ mod git_tests {
     use src2md::git::repo_name_from_url;
 
     #[test]
+    fn cli_clones_selected_branch_and_respects_gitignore() -> anyhow::Result<()> {
+        let version = git2::Version::get();
+        assert!(version.https() && version.ssh(), "{version:?}");
+        let dir = tempfile::tempdir()?;
+        let source = dir.path().join("source");
+        let repo = git2::Repository::init_bare(&source)?;
+        let author = git2::Signature::now("Test", "test@example.com")?;
+        for branch in ["main", "other"] {
+            let mut builder = repo.treebuilder(None)?;
+            builder.insert("selected.txt", repo.blob(branch.as_bytes())?, 0o100644)?;
+            builder.insert(".gitignore", repo.blob(b"skip.txt\n")?, 0o100644)?;
+            builder.insert("skip.txt", repo.blob(b"omit")?, 0o100644)?;
+            let tree = repo.find_tree(builder.write()?)?;
+            let reference = format!("refs/heads/{branch}");
+            repo.commit(Some(&reference), &author, &author, branch, &tree, &[])?;
+        }
+        repo.set_head("refs/heads/main")?;
+
+        let result = std::process::Command::new(env!("CARGO_BIN_EXE_src2md"))
+            .current_dir(dir.path())
+            .arg("--git")
+            .arg(&source)
+            .args(["--branch", "other", "-o", "bundle.md"])
+            .output()?;
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let bundle = std::fs::read_to_string(dir.path().join("bundle.md"))?;
+        assert!(bundle.contains("other"));
+        assert!(!bundle.contains("skip.txt"));
+        Ok(())
+    }
+
+    #[test]
     fn test_repo_name_extraction() {
         assert_eq!(
             repo_name_from_url("https://github.com/user/repo.git"),
@@ -682,4 +718,104 @@ mod mdbook_tests {
 
         Ok(())
     }
+}
+
+#[test]
+fn cli_preserves_existing_output_when_selection_is_invalid() -> anyhow::Result<()> {
+    let dir = tempdir()?;
+    let output = dir.path().join("existing.md");
+    std::fs::write(&output, "original")?;
+    for args in [
+        &["--ignore-file", "missing"][..],
+        &["nonexistent.rs"],
+        &["existing.md"],
+    ] {
+        let result = std::process::Command::new(env!("CARGO_BIN_EXE_src2md"))
+            .current_dir(dir.path())
+            .args(args)
+            .args(["-o", "existing.md"])
+            .output()?;
+        assert!(!result.status.success(), "unexpected success for {args:?}");
+        assert_eq!(std::fs::read_to_string(&output)?, "original");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn empty_bundle_is_excluded_on_subsequent_runs() -> anyhow::Result<()> {
+    let dir = tempdir()?;
+    let root = dir.path().to_path_buf();
+    let empty = root.join("empty.md");
+    run_src2md(test_config(empty.clone(), root.clone())).await?;
+    assert!(
+        fs::read_to_string(empty)
+            .await?
+            .starts_with(OUTPUT_MAGIC_HEADER)
+    );
+
+    let next = root.join("next.md");
+    run_src2md(test_config(next.clone(), root)).await?;
+    assert!(!fs::read_to_string(next).await?.contains("empty.md"));
+    Ok(())
+}
+
+#[cfg(feature = "restore")]
+#[tokio::test]
+async fn roundtrip_preserves_literal_markers_and_line_endings() -> anyhow::Result<()> {
+    let dir = tempdir()?;
+    let root = dir.path();
+    let cases = [
+        ("empty.txt", ""),
+        (
+            "marker.rs",
+            "const LABEL: &str = \"(binary file omitted)\";\n",
+        ),
+        ("nested.md", "```\r\n## inner\r\n```\r\n\r\n"),
+        ("trailing-cr.txt", "last byte\r"),
+        ("unicode.txt", "Hyvää päivää\n\n"),
+    ];
+    for (name, text) in cases {
+        fs::write(root.join(name), text).await?;
+    }
+    fs::write(root.join("invalid.bin"), [0x80, 0xff]).await?;
+    let bundle = root.join("bundle.md");
+    let restored = root.join("restored");
+    run_src2md(test_config(bundle.clone(), root.to_owned())).await?;
+    assert!(
+        fs::read_to_string(&bundle)
+            .await?
+            .contains("## invalid.bin\n\n(binary file omitted)")
+    );
+    extract_from_markdown(&bundle, Some(&restored)).await?;
+    for (name, text) in cases {
+        assert_eq!(
+            fs::read(restored.join(name)).await?,
+            text.as_bytes(),
+            "{name}"
+        );
+    }
+    assert!(!restored.join("invalid.bin").exists());
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn multiline_names_cannot_introduce_extra_headings() -> anyhow::Result<()> {
+    let dir = tempdir()?;
+    let root = dir.path();
+    fs::write(root.join("bad\n## extra.rs"), "hidden").await?;
+    fs::write(root.join("valid.rs"), "visible").await?;
+    let output = root.join("bundle.md");
+    let mut config = test_config(output.clone(), root.to_owned());
+    config.fail_fast = false;
+    run_src2md(config).await?;
+    let text = fs::read_to_string(&output).await?;
+    assert!(!text.contains("extra.rs"));
+    assert!(text.contains("visible"));
+    assert!(
+        run_src2md(test_config(output, root.to_owned()))
+            .await
+            .is_err()
+    );
+    Ok(())
 }

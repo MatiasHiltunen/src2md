@@ -12,6 +12,8 @@ Useful for sharing code with LLMs, creating documentation snapshots, or archivin
 
 ## Installation
 
+Building from source requires Rust 1.88 or newer.
+
 ```bash
 cargo install src2md
 ```
@@ -56,14 +58,14 @@ src2md --restore project.md --restore-path ./restored/
 - Walks directories and collects text files
 - Wraps each file in a fenced code block with syntax highlighting
 - Handles nested code blocks safely (uses extended backtick fences)
-- Skips binary files (lists them without content)
+- Lists binary and non-UTF-8 files without including their contents
 - Can restore the original files from the Markdown output
 
 ## What It Excludes (by default)
 
 - Hidden files and directories (`.git`, `.env`, etc.)
 - Lock files (`Cargo.lock`, `package-lock.json`, `yarn.lock`, etc.)
-- Its own previous output files
+- Symbolic links and previous src2md bundles
 
 ## Usage Examples
 
@@ -112,7 +114,8 @@ src2md --mdbook ./book/src
 mdbook build book/
 ```
 
-This creates:
+Choose a dedicated output directory separate from the project root. Later runs exclude that directory from the book.
+
 - `SUMMARY.md` with chapter structure based on directory layout
 - One `.md` file per folder, with each file as a section
 - Nested folders become nested chapters
@@ -139,10 +142,7 @@ src2md --restore project.md --restore-path ./restored/
 src2md --restore project.md
 ```
 
-This recreates the original directory structure and file contents. Useful for:
-- Recovering code shared in a Markdown document
-- Unpacking code snippets from LLM conversations
-- Reverting to a previous snapshot
+Restore replaces existing files at matching paths. Use a fresh directory when inspecting a bundle. Paths must be relative, without `..` or symbolic links. Binary placeholders are skipped.
 
 ## CLI Reference
 
@@ -153,7 +153,7 @@ Arguments:
   [PATHS]...                Files or directories to include
 
 Options:
-  -o, --output <FILE>       Output file (default: {project}_{timestamp}.md)
+  -o, --output <FILE>       Output file (default: {project}_content_{timestamp}.md)
   --ignore-file <FILE>      Custom ignore file (like .gitignore)
   -e, --ext <EXT>           Filter by extensions (comma-separated: rs,ts,js)
   -v, --verbose             Increase verbosity (-v, -vv, -vvv)
@@ -194,6 +194,8 @@ src2md = { version = "0.1", default-features = false }
 
 ### Example
 
+This example uses the default features.
+
 ```rust
 use src2md::{Config, run_src2md};
 use std::collections::HashSet;
@@ -207,20 +209,15 @@ async fn main() -> anyhow::Result<()> {
         ignore_file: None,
         specific_paths: HashSet::new(),
         extensions: HashSet::new(),
-        #[cfg(feature = "restore")]
         restore_input: None,
-        #[cfg(feature = "restore")]
         restore_path: None,
         verbosity: 0,
         fail_fast: false,
-        #[cfg(feature = "git")]
         git_url: None,
-        #[cfg(feature = "git")]
         git_branch: None,
-        #[cfg(feature = "mdbook")]
         mdbook_output: None,
     };
-    
+
     run_src2md(config).await
 }
 ```

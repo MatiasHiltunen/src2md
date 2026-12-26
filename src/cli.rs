@@ -1,8 +1,8 @@
 use anyhow::Result;
-use chrono::Utc;
 use clap::{Arg, Command};
 use std::collections::HashSet;
 use std::path::PathBuf;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Configuration for src2md operations.
 pub struct Config {
@@ -36,6 +36,11 @@ pub struct Config {
     /// Output directory for mdbook format (requires `mdbook` feature).
     #[cfg(feature = "mdbook")]
     pub mdbook_output: Option<PathBuf>,
+}
+
+fn default_output_path(name: &str) -> Result<PathBuf> {
+    let timestamp = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
+    Ok(std::env::current_dir()?.join(format!("{name}_content_{timestamp}.md")))
 }
 
 /// Parses command-line arguments and returns a Config.
@@ -203,17 +208,10 @@ pub fn parse_args() -> Result<Config> {
         // Extract repo name for default output filename
         let repo_name =
             crate::git::repo_name_from_url(git_url).unwrap_or_else(|| "repo".to_string());
-        let timestamp = Utc::now().timestamp();
-        let default_filename = format!("{repo_name}_content_{timestamp}.md");
-
-        let output_path = matches
-            .get_one::<String>("output")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| {
-                std::env::current_dir()
-                    .unwrap_or_default()
-                    .join(default_filename)
-            });
+        let output_path = match matches.get_one::<String>("output") {
+            Some(path) => PathBuf::from(path),
+            None => default_output_path(&repo_name)?,
+        };
 
         let ignore_file = matches.get_one::<String>("ignore-file").map(PathBuf::from);
 
@@ -268,19 +266,16 @@ pub fn parse_args() -> Result<Config> {
 
     // Standard mode: process local directory
     let project_root = std::env::current_dir()?;
-    let default_filename = {
-        let folder_name = project_root
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("project");
-        let timestamp = Utc::now().timestamp();
-        format!("{folder_name}_content_{timestamp}.md")
+    let output_path = match matches.get_one::<String>("output") {
+        Some(path) => PathBuf::from(path),
+        None => {
+            let folder_name = project_root
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("project");
+            default_output_path(folder_name)?
+        }
     };
-
-    let output_path = matches
-        .get_one::<String>("output")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| project_root.join(default_filename));
 
     let ignore_file = matches.get_one::<String>("ignore-file").map(PathBuf::from);
 
